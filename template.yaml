@@ -1,0 +1,43 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: TMview Live Data Bridge (Lambda + Function URL, proxy creds in Secrets Manager)
+
+Parameters:
+  ProxySecretName:
+    Type: String
+    Default: tmview-bridge/proxy
+    Description: 'Secrets Manager secret holding {"proxy_urls": "http://user:pass@host:port,..."}'
+
+Resources:
+  BridgeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: app.lambda_handler
+      Runtime: python3.13
+      Timeout: 30
+      MemorySize: 256
+      ReservedConcurrentExecutions: 2   # hard cap so we can never hammer TMview
+      Environment:
+        Variables:
+          PROXY_SECRET_NAME: !Ref ProxySecretName
+          MIN_INTERVAL_SECONDS: "1.0"
+          LOG_LEVEL: INFO
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ProxySecretName}-*
+      FunctionUrlConfig:
+        AuthType: NONE          # reviewers must be able to call it without AWS auth
+        Cors:
+          AllowOrigins: ["*"]
+          AllowMethods: [GET]
+
+Outputs:
+  BaseUrl:
+    Value: !GetAtt BridgeFunctionUrl.FunctionUrl
+  SearchExample:
+    Value: !Sub "${BridgeFunctionUrl.FunctionUrl}search?q=nike&page=1"
+  HealthUrl:
+    Value: !Sub "${BridgeFunctionUrl.FunctionUrl}health"

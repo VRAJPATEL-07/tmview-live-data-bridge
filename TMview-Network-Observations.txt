@@ -1,0 +1,33 @@
+TMview Response Findings
+
+Endpoint:
+POST https://www.tmdn.org/tmview/api/search/results?translate=true
+
+Request payload:
+{
+  "page": "1",
+  "pageSize": "30",
+  "criteria": "C",
+  "basicSearch": "nike",
+  "newPage": true
+}
+
+Response:
+- Main records array: tradeMarks
+- Current page: page
+- Total pages: totalPages
+- Total matching results: totalResults
+
+Observed pagination:
+- page = 1
+- totalPages = 533
+- totalResults = 15989
+
+Observed trademark fields:
+ST13, tmName, tmOffice, tmOfficeURL, tProtection,
+applicationNumber, registrationNumber, tradeMarkStatus,
+niceClass, applicantName, applicationDate, tradeMarkType,
+registrationDate, expirationDate.
+
+Note:
+Some fields are optional and may not be present in every record.

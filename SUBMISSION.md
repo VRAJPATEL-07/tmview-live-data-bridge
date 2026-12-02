@@ -1,73 +1,103 @@
-# Take-Home Submission: TMview Live Data Bridge
+# TMview Live Data Bridge - Take-Home Submission
 
-**Candidate:** Vraj <LAST NAME> · <COLLEGE> · Submitted <DATE/TIME IST>
+## 1. Live Deployment and Example
 
-> **Fill in every `<<...>>` from your own test runs before sending. Delete this box.**
-> Nothing below is claimed as done unless you have actually done it. Honesty is scored.
+**AWS Region:** `ap-south-1` (Mumbai)
 
-## 1. Live URLs
-- Health: `<<https://xxxx.lambda-url.ap-south-1.on.aws/health>>`
-- Search: `<<https://xxxx.lambda-url.ap-south-1.on.aws/search?q=nike&page=1>>`
-- Code: `<<GitHub link>>`
+**Base URL:**
+https://234l6s5dsnt2dbmci4a4sfddsa0vwqfg.lambda-url.ap-south-1.on.aws/
 
-Example call: `curl "<<BASE>>/search?q=nike&page=1"`
+**Health endpoint:**
+https://234l6s5dsnt2dbmci4a4sfddsa0vwqfg.lambda-url.ap-south-1.on.aws/health
+
+**Search endpoint:**
+https://234l6s5dsnt2dbmci4a4sfddsa0vwqfg.lambda-url.ap-south-1.on.aws/search?q=nike&page=1
+
+**Example call:**
+
+```bash
+curl "https://234l6s5dsnt2dbmci4a4sfddsa0vwqfg.lambda-url.ap-south-1.on.aws/search?q=nike&page=1"
+```
+
+**Sample response:** See `Claw-Submission/sample-search-response.json`. It contains two real records from a successful live search response.
+
+**Health response observed:**
 
 ```json
-<<paste the real JSON from your run, trimmed to 2 results if long>>
+{
+  "status": "ok",
+  "egress_ip": "198.23.243.226"
+}
 ```
-Health: `<<{"status":"ok","egress_ip":"..."}>>`
 
-## 2. Write-up
+## 2. Technical Write-up
 
 ### a. How I found the data endpoint
-The page HTML contains no results; the Angular front end loads them with a separate XHR.
-In DevTools → Network → Fetch/XHR, searching "nike" shows:
 
-- **Method/URL:** `POST https://www.tmdn.org/tmview/api/search/results`
-- **Body (JSON):** `{"page":"1","pageSize":"30","criteria":"C","basicSearch":"nike"}`
-  (`criteria` must be uppercase `C`; other values return 400. Paging changes only `page`.)
-- **Key headers:** `Content-Type: application/json`, `Accept: application/json`, `Origin` and `Referer` = `https://www.tmdn.org/tmview/`, browser-like `User-Agent`.
-- **Cookies/token:** `<<list the cookies you saw set by the first page load, or "none required">>`
-- **Observed in my own Network tab:** `<<confirm status, response keys, whether page is 0- or 1-based>>`
+The TMview page does not contain the trademark search results directly in its initial HTML. The Angular front end loads the results through a separate XHR request.
 
-My server makes exactly this: a warm-up `GET /tmview/` (to obtain session cookies), then the POST above, over one proxy.
+Using DevTools -> Network -> Fetch/XHR and performing a search for "nike", I identified the following request.
+
+- **Method and URL:** `POST https://www.tmdn.org/tmview/api/search/results?translate=true`
+- **Request body:**
+
+```json
+{
+  "page": "1",
+  "pageSize": "30",
+  "criteria": "C",
+  "basicSearch": "nike",
+  "newPage": true
+}
+```
+
+- **Important headers:** `Content-Type: application/json`, `Accept: application/json`, the TMview website's `Origin` and `Referer`, and a browser-like `User-Agent`.
+- **Session handling:** My server performs a warm-up `GET` request to `/tmview/` before sending the search POST, allowing the HTTP session to obtain cookies.
+- **Response structure:** The successful response contained `tradeMarks`, `page`, `totalPages`, and `totalResults`.
+
+The public API uses 1-based page numbering. My implementation preserves this behavior and maps the upstream response into a consistent JSON response.
 
 ### b. What broke first and how I fixed it
-`<<Describe what REALLY happened, e.g. "direct call from Lambda returned HTML challenge / 403 / empty", "400 because criteria lowercase", "page was 0-based". Keep to what you observed.>>`
+
+During the first live test, the `/search` endpoint returned HTTP 502 because the TMview warm-up request raised an HTTPError. A subsequent request completed successfully and returned 30 trademark records with pagination metadata.
+
+I also encountered deployment configuration issues involving the IAM `iam:PassRole` permission and the AWS account's Lambda concurrency quota. I resolved the IAM permission issue and removed the reserved-concurrency setting that AWS could not accommodate. The final AWS SAM deployment completed successfully.
 
 ### c. Proxy
-- **Provider:** `<<e.g. Webshare / Decodo trial>>`, residential/ISP IPs so the exit is not an AWS datacenter IP.
-- **Rotation:** one proxy chosen at random from the configured pool (or the provider's rotating gateway) per request; IP-echo and TMview calls share that same proxy, and there is no direct fallback.
-- **Evidence:** direct from Lambda: `<<result>>`. Via proxy: `<<result>>`. `/health` egress IPs on 3 calls: `<<ip1, ip2, ip3>>`; Lambda's own IP would be `<<AWS range>>`.
+
+- **Provider:** Webshare.
+- **Configuration:** Proxy URLs are stored in AWS Secrets Manager and loaded by the Lambda function at runtime.
+- **Rotation:** The application uses round-robin proxy selection within each warm Lambda execution environment. Separate Lambda environments may independently select the same proxy, so rotation is not globally synchronized.
+- **Network behavior:** The IP-echo check and TMview requests use the configured proxy. The application does not fall back to a direct connection if proxy configuration fails.
+- **Evidence:** The deployed `/health` endpoint successfully returned the observed proxy egress IP `198.23.243.226`. Proxy connectivity was also tested separately before deployment.
 
 ### d. Deployment and secrets
-AWS SAM: Lambda (Python 3.13) with a Function URL, in `<<region>>`. Proxy credentials are in AWS Secrets Manager and read at runtime by an IAM policy scoped to that one secret; none are in the repo (`.env` is git-ignored, `.env.example` has placeholders). Reserved concurrency 2 and a 1 s minimum gap between upstream calls limit load on TMview. The URL stays up until `<<date>>` (5+ days).
 
-### e. Limitations / next steps
-- Field mapping verified against `<<N>>` real responses only; unusual records may have null fields.
-- The per-container throttle is not global across Lambda containers; I'd use DynamoDB/SQS rate limiting.
-- TMview's WAF or endpoint could change without notice; I'd add monitoring and an alert on non-JSON/challenge responses.
-- No result caching (by requirement); a short cache would be the first thing I'd add in production.
-- Function URL is public with no auth/API key; I'd put API Gateway + usage plan in front.
-- `<<anything else not done or flaky>>`
+The application is deployed using AWS SAM on AWS Lambda with a public Lambda Function URL in the `ap-south-1` (Mumbai) region.
 
----
-## Email to send (reply to the original thread)
-**To:** aditya@clawlaw.in, claw.lawyers@gmail.com
-**Subject:** Take-Home Submission — Vraj <LAST NAME>, <COLLEGE>
+Proxy credentials are stored in AWS Secrets Manager under the secret name `tmview-bridge/proxy`. The Lambda execution role has permission to read the configured secret. Actual proxy credentials are not stored in the Git repository; `.env` is excluded through `.gitignore`, and `.env.example` contains placeholders only.
 
-Hi Team Claw,
+The Lambda function uses bounded HTTP timeouts and limited retry behavior. Proxy configuration errors fail closed rather than silently connecting directly.
 
-Please find my Round 1 submission:
+The Function URL is publicly accessible without authentication so that reviewers can test the endpoints directly.
 
-1. Live endpoints
-   - /health: <<URL>>
-   - /search: <<URL>> (example: `?q=nike&page=1`; JSON in the attached write-up)
-2. Code: <<GitHub link>>
-3. Write-up: attached (<=1.5 pages).
+### e. Limitations and next steps
 
-The service will stay live until <<date>>. I have noted in section (e) what is not done or limited.
+- **Proxy rotation:** Round-robin selection is local to each warm Lambda execution environment, not globally coordinated. A shared rate limiter using DynamoDB or SQS could provide stronger coordination.
+- **Upstream reliability:** TMview's endpoint or WAF behavior may change. Monitoring and alerts for failed requests, unexpected response formats, and challenge pages would improve reliability.
+- **Caching:** No result caching is currently implemented. A short-lived cache could reduce repeated upstream requests in a production environment.
+- **Access control:** The Lambda Function URL is public and has no authentication or API key. API Gateway with suitable authentication and usage controls would be a production improvement.
+- **Data variations:** The response mapping is based on observed TMview records. Some fields may be missing or null in other records, so additional edge-case testing would be useful.
+- **Rate limiting:** The current application-level proxy selection and request controls are not a global rate limiter across Lambda environments.
 
-Thanks,
-Vraj <LAST NAME>
-<<phone>> · <<email>>
+## 3. Repository and Evidence
+
+**GitHub repository:**
+
+https://github.com/VRAJPATEL-07/tmview-live-data-bridge
+
+**Sample response:** `Claw-Submission/sample-search-response.json`
+
+**Evidence screenshots:** `Claw-Submission/evidence/`
+
+The evidence folder contains screenshots documenting proxy connectivity, endpoint discovery, request details, response data, and successful deployment and endpoint testing.

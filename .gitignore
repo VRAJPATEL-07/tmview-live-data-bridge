@@ -43,3 +43,6 @@ temp/
 *.swp
 *.swo
 *~
+
+# Local full live API response
+/search-response.json

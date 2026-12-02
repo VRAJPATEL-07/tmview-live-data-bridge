@@ -17,7 +17,6 @@ Resources:
       Runtime: python3.13
       Timeout: 60
       MemorySize: 256
-      ReservedConcurrentExecutions: 2   # hard cap so we can never hammer TMview
       Environment:
         Variables:
           PROXY_SECRET_NAME: !Ref ProxySecretName

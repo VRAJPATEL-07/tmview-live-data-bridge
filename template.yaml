@@ -15,13 +15,14 @@ Resources:
       CodeUri: src/
       Handler: app.lambda_handler
       Runtime: python3.13
-      Timeout: 30
+      Timeout: 60
       MemorySize: 256
       ReservedConcurrentExecutions: 2   # hard cap so we can never hammer TMview
       Environment:
         Variables:
           PROXY_SECRET_NAME: !Ref ProxySecretName
           MIN_INTERVAL_SECONDS: "1.0"
+          HTTP_TIMEOUT: "5"
           LOG_LEVEL: INFO
       Policies:
         - Statement:

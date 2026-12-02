@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import types
 
 import pytest
 import requests
@@ -39,6 +40,18 @@ class FakeResponse:
             raise requests.HTTPError(f"HTTP {self.status_code}")
 
 
+class FakeClientError(Exception):
+    def __init__(self, response):
+        self.response = response
+
+    def __str__(self):
+        return "sensitive-error-marker"
+
+
+class FakeBotoCoreError(Exception):
+    pass
+
+
 class FakeSession:
     def __init__(self, ip_url, post_responses=None, warmup_response=None):
         self.ip_url = ip_url
@@ -55,7 +68,45 @@ class FakeSession:
 
     def post(self, url, **kwargs):
         self.calls.append(("POST", url, kwargs))
-        return self.post_responses.pop(0)
+        response = self.post_responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+def install_fake_secrets_manager(monkeypatch, response=None, error=None):
+    calls = {}
+
+    class FakeConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class FakeSecretsClient:
+        def get_secret_value(self, SecretId):
+            calls["secret_id"] = SecretId
+            if error is not None:
+                raise error
+            return response
+
+    def create_client(service_name, config):
+        calls["service_name"] = service_name
+        calls["config"] = config
+        return FakeSecretsClient()
+
+    boto3_module = types.ModuleType("boto3")
+    boto3_module.client = create_client
+    botocore_module = types.ModuleType("botocore")
+    botocore_module.__path__ = []
+    config_module = types.ModuleType("botocore.config")
+    config_module.Config = FakeConfig
+    exceptions_module = types.ModuleType("botocore.exceptions")
+    exceptions_module.BotoCoreError = FakeBotoCoreError
+    exceptions_module.ClientError = FakeClientError
+    monkeypatch.setitem(sys.modules, "boto3", boto3_module)
+    monkeypatch.setitem(sys.modules, "botocore", botocore_module)
+    monkeypatch.setitem(sys.modules, "botocore.config", config_module)
+    monkeypatch.setitem(sys.modules, "botocore.exceptions", exceptions_module)
+    return calls, FakeClientError, FakeBotoCoreError
 
 
 def configure_fake(
@@ -88,6 +139,182 @@ def configure_fake(
     monkeypatch.setattr(app, "throttle", lambda: None)
     monkeypatch.setattr(app.time, "sleep", lambda _seconds: None)
     return session, created_sessions
+
+
+def test_secrets_manager_json_is_loaded_with_bounded_sdk_config(monkeypatch):
+    proxies = "http://user:pass@proxy-1.test:8080,http://user:pass@proxy-2.test:8080"
+    calls, _, _ = install_fake_secrets_manager(
+        monkeypatch,
+        response={"SecretString": json.dumps({"proxy_urls": proxies})},
+    )
+    monkeypatch.setenv("PROXY_SECRET_NAME", "tmview-bridge/proxy")
+    monkeypatch.setenv("PROXY_URLS", "http://fallback:pass@fallback.test:8080")
+    monkeypatch.setattr(app, "_proxies", None)
+    monkeypatch.setattr(app, "_proxy_index", 0)
+
+    assert app.load_proxies() == proxies.split(",")
+    assert calls["service_name"] == "secretsmanager"
+    assert calls["secret_id"] == "tmview-bridge/proxy"
+    assert calls["config"].kwargs == {
+        "connect_timeout": app.SECRET_CONNECT_TIMEOUT,
+        "read_timeout": app.SECRET_READ_TIMEOUT,
+        "retries": {"mode": "standard", "total_max_attempts": 1},
+    }
+
+
+def test_plaintext_secret_format_remains_supported(monkeypatch):
+    plaintext = (
+        "http://user:pass@proxy-1.test:8080\n"
+        "http://user:pass@proxy-2.test:8080"
+    )
+    install_fake_secrets_manager(
+        monkeypatch, response={"SecretString": plaintext}
+    )
+    monkeypatch.setenv("PROXY_SECRET_NAME", "tmview-bridge/proxy")
+    monkeypatch.setattr(app, "_proxies", None)
+
+    assert app.load_proxies() == plaintext.splitlines()
+
+
+@pytest.mark.parametrize(
+    "secret_string",
+    [
+        '{"proxy_urls":',
+        "{}",
+        "not-json",
+        '{"proxy_urls": ["http://user:pass@proxy.test:8080"]}',
+        '{"proxy_urls": ""}',
+        '{"proxy_urls": "   "}',
+        "[]",
+        "",
+    ],
+)
+def test_malformed_or_empty_secret_configuration_is_rejected(
+    monkeypatch, secret_string
+):
+    install_fake_secrets_manager(
+        monkeypatch, response={"SecretString": secret_string}
+    )
+    monkeypatch.setenv("PROXY_SECRET_NAME", "tmview-bridge/proxy")
+    monkeypatch.setattr(app, "_proxies", None)
+
+    with pytest.raises(app.HttpError) as error:
+        app.load_proxies()
+
+    assert error.value.status == 503
+    if secret_string:
+        assert secret_string not in error.value.message
+
+
+def test_secret_without_secret_string_is_rejected(monkeypatch):
+    install_fake_secrets_manager(monkeypatch, response={"SecretBinary": b"data"})
+    monkeypatch.setenv("PROXY_SECRET_NAME", "tmview-bridge/proxy")
+    monkeypatch.setattr(app, "_proxies", None)
+
+    with pytest.raises(app.HttpError) as error:
+        app.load_proxies()
+
+    assert error.value.status == 503
+
+
+@pytest.mark.parametrize(
+    "proxy_url",
+    [
+        "ftp://user:pass@proxy.test:8080",
+        "http://proxy.test:8080",
+        "http://user:pass@proxy.test",
+        "http://user:pass@proxy.test:notaport",
+        "http://user:pass@proxy.test:8080/path",
+        "http://user:pass@proxy.test:8080?token=value",
+        "http://user:bad%zz@proxy.test:8080",
+    ],
+)
+def test_invalid_proxy_url_is_rejected(monkeypatch, proxy_url):
+    monkeypatch.delenv("PROXY_SECRET_NAME", raising=False)
+    monkeypatch.setenv("PROXY_URLS", proxy_url)
+    monkeypatch.setattr(app, "_proxies", None)
+
+    with pytest.raises(app.HttpError) as error:
+        app.load_proxies()
+
+    assert error.value.status == 503
+    assert proxy_url not in error.value.message
+
+
+def test_missing_secret_fails_closed_without_env_fallback(monkeypatch, caplog):
+    install_fake_secrets_manager(
+        monkeypatch,
+        error=FakeClientError({"Error": {"Code": "ResourceNotFoundException"}}),
+    )
+    monkeypatch.setenv("PROXY_SECRET_NAME", "tmview-bridge/proxy")
+    monkeypatch.setenv("PROXY_URLS", "http://fallback:pass@fallback.test:8080")
+    monkeypatch.setattr(app, "_proxies", None)
+    monkeypatch.setattr(
+        app,
+        "new_session",
+        lambda _proxy: pytest.fail("must not create a direct or proxy session"),
+    )
+
+    status, body = call("/search", {"q": "nike", "page": "1"})
+
+    assert status == 503
+    assert body == {"error": "Configured proxy secret was not found"}
+    assert "sensitive-error-marker" not in caplog.text
+
+
+def test_secrets_manager_errors_are_sanitized_in_api_and_logs(monkeypatch, caplog):
+    install_fake_secrets_manager(monkeypatch)
+    error = FakeClientError({"Error": {"Code": "AccessDeniedException"}})
+    monkeypatch.setenv("PROXY_SECRET_NAME", "tmview-bridge/proxy")
+    monkeypatch.setattr(app, "_proxies", None)
+
+    def raise_error(service_name, config):
+        raise error
+
+    fake_boto3 = sys.modules["boto3"]
+    monkeypatch.setattr(fake_boto3, "client", raise_error)
+
+    status, body = call("/search", {"q": "nike", "page": "1"})
+
+    assert status == 503
+    assert body == {"error": "Unable to retrieve configured proxy secret"}
+    assert "sensitive-error-marker" not in body["error"]
+    assert "sensitive-error-marker" not in caplog.text
+
+
+def test_secrets_manager_transport_error_is_sanitized(monkeypatch, caplog):
+    install_fake_secrets_manager(
+        monkeypatch, error=FakeBotoCoreError("sensitive-error-marker")
+    )
+    monkeypatch.setenv("PROXY_SECRET_NAME", "tmview-bridge/proxy")
+    monkeypatch.setattr(app, "_proxies", None)
+
+    status, body = call("/search", {"q": "nike", "page": "1"})
+
+    assert status == 503
+    assert body == {"error": "Unable to retrieve configured proxy secret"}
+    assert "sensitive-error-marker" not in body["error"]
+    assert "sensitive-error-marker" not in caplog.text
+
+
+def test_invalid_proxy_error_is_sanitized_in_api_and_logs(monkeypatch, caplog):
+    secret_marker = "secret-marker-not-for-logs"
+    monkeypatch.delenv("PROXY_SECRET_NAME", raising=False)
+    monkeypatch.setenv(
+        "PROXY_URLS", f"http://user:{secret_marker}@proxy.test:notaport"
+    )
+    monkeypatch.setattr(app, "_proxies", None)
+    monkeypatch.setattr(
+        app,
+        "new_session",
+        lambda _proxy: pytest.fail("invalid proxy must be rejected before use"),
+    )
+
+    status, body = call("/search", {"q": "nike", "page": "1"})
+
+    assert status == 503
+    assert secret_marker not in json.dumps(body)
+    assert secret_marker not in caplog.text
 
 
 def sample_payload(page=1):
@@ -133,6 +360,11 @@ def test_search_uses_confirmed_request_and_one_proxy_session(monkeypatch):
         ),
     ]
     post_kwargs = session.calls[-1][2]
+    assert [call[2]["timeout"] for call in session.calls] == [
+        app.HTTP_TIMEOUT,
+        app.HTTP_TIMEOUT,
+        app.HTTP_TIMEOUT,
+    ]
     assert post_kwargs["json"] == {
         "page": "1",
         "pageSize": "30",
@@ -280,6 +512,24 @@ def test_persistent_5xx_retries_only_once(monkeypatch):
     assert len([call for call in session.calls if call[0] == "POST"]) == 2
 
 
+def test_post_timeout_retries_once_with_bounded_delay(monkeypatch):
+    session, _ = configure_fake(
+        monkeypatch,
+        post_responses=[
+            requests.Timeout("sensitive-proxy-marker"),
+            FakeResponse(payload=sample_payload()),
+        ],
+    )
+    delays = []
+    monkeypatch.setattr(app.time, "sleep", delays.append)
+
+    payload = app.fetch_tmview(session, "nike", 1)
+
+    assert payload == sample_payload()
+    assert len([call for call in session.calls if call[0] == "POST"]) == 2
+    assert delays == [app.RETRY_DELAY_SECONDS]
+
+
 def test_failed_warmup_stops_before_search(monkeypatch):
     session, _ = configure_fake(
         monkeypatch, warmup_response=FakeResponse(status_code=503)
@@ -312,6 +562,16 @@ def test_missing_proxy_configuration_returns_503(monkeypatch):
 
     assert status == 503
     assert "No proxy configured" in body["error"]
+
+
+def test_proxy_selection_round_robins_within_process(monkeypatch):
+    proxies = ["http://proxy-1.test", "http://proxy-2.test", "http://proxy-3.test"]
+    monkeypatch.setattr(app, "_proxies", proxies)
+    monkeypatch.setattr(app, "_proxy_index", 0)
+
+    selected = [app.pick_proxy() for _ in range(7)]
+
+    assert selected == proxies + proxies + proxies[:1]
 
 
 def test_route_validation_and_method_errors():

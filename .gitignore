@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+secret.json
 
 # AWS SAM build output
 .aws-sam/
